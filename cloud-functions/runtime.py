@@ -239,13 +239,25 @@ IMAGE_HEADERS = {
 def download(url, headers=None):
     if urlsplit(url).scheme not in ("https", "http"):
         raise ApiError(400, "无效图片地址")
-    try:
-        response = http.get(url, headers={**IMAGE_HEADERS, **(headers or {})})
-        if response.status_code != 200:
-            raise ApiError(response.status_code if response.status_code in (403,404,410,429) else 502, "图片上游错误", response.headers.get("Retry-After", "2"))
-        return response.content
-    except network.RequestException as e:
-        raise ApiError(502, "图片网络异常") from e
+    # 图床偶发超时/5xx，单次失败会让整页图片 502，按需重试几次。
+    attempts = 1+max(0, int(os.environ.get("IMAGE_DOWNLOAD_RETRIES", "2")))
+    failure = ApiError(502, "图片网络异常")
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(min(0.5, 0.1*attempt))
+            budget()
+        try:
+            response = http.get(url, headers={**IMAGE_HEADERS, **(headers or {})})
+            if response.status_code == 200:
+                return response.content
+            failure = ApiError(response.status_code if response.status_code in (403,404,410,429) else 502,
+                               "图片上游错误", response.headers.get("Retry-After", "2"))
+            if response.status_code in (403,404,410):
+                break  # 地址/权限问题，重试无意义
+        except network.RequestException as e:
+            failure = ApiError(502, "图片网络异常")
+            failure.__cause__ = e
+    raise failure
 
 
 def params(default=600):

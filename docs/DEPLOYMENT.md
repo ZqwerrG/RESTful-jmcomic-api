@@ -2,7 +2,13 @@
 
 三平台共用 `cloud-functions/backend.py` 与 `runtime.py`，旧 API 路径/key 保留。
 JM 已移除全局图片捕获、downloader 修改和自代理；图片在同请求还原后只编码一次。
-账号配置为环境变量，用户 Cookie 覆盖服务账号；客户端逐请求创建，库重试为 0。
+账号配置为环境变量，用户 Cookie 覆盖服务账号；客户端逐请求创建。
+502 根因与修复：库内置 API 域名成片失效，而库重试为 0、会话超时 4 秒、冷启动还要等
+域名服务器（失败后进程内永久标记），首发必然失败。现自带候选域名列表（内置回退 +
+`JM_DOMAINS` 覆盖），`JM_RETRY_TIMES=1`、`JM_TIMEOUT=6`，TLS 指纹默认 safari，
+候选全挂时按 `JM_DOMAIN_RENEW_SECONDS` 冷却触发一次库的域名更新。
+album 真实页数取自 `/album` 原始响应的 `total_photos`（库适配器固定写 0）；
+不存在的本子/章节返回 404；搜索页数默认关闭（`SEARCH_PAGES=1` 开启，上游请求放大 10 倍）。
 
 VPS：创建 Python 3.14 venv，`pip install -r requirements.txt`，从 `.env.example`
 配置 `.env`，`set -a; . ./.env; set +a`，`gunicorn -c gunicorn.conf.py index:app`。
