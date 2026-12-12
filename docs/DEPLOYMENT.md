@@ -20,6 +20,12 @@ Serverless 清空 `CACHE_DB`；VPS 必须设置各 worker 共用的持久路径�
 合并相同请求，全局冷图片 2、单 worker 1。RedisURL 可选，短超时，协调失败 503，
 热缓存可用；Redis 使用 noeviction，以免协调键被淘汰。SQLite 实际磁盘还含 WAL/空闲页。
 
+图片列表返回带章节内容版本的稳定路径 `/image/chapter/<id>/<hash>/<filename>`，
+封面使用 `/image/cover/<id>/cover.jpg`；旧图片接口继续可用，章节列表保留 `page_count`。
+`ifLVGL=1&lvgl=8` / `ifLVGL=1&lvgl=9` 可明确输出版本；省略 `lvgl` 时按 User-Agent
+识别，自动识别的二进制响应为 private,no-store，避免不同设备共用 CDN 缓存。
+404/405 等 HTTP 错误统一返回 JSON，路由支持末尾斜杠。
+
 width/w 1–2047、quality/q 1–100，LVGL > PNG > JPEG；透明白底、长图完整等比缩小。
 默认下载 20MiB、解码 3200万像素、响应 4MiB，HTTP 返回完整二进制和长度。
 Cookie/Authorization 响应 private,no-store；错误 no-store；公共图缓存24小时。

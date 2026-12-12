@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import requests as network
 from flask import Flask, Response, g, has_request_context, jsonify, request
+from werkzeug.exceptions import HTTPException
 from PIL import Image
 
 VERSION = "indexed8-v3"
@@ -260,6 +261,12 @@ def download(url, headers=None):
     raise failure
 
 
+def _legacy_lvgl_major():
+    fields = request.headers.get("User-Agent", "").split("/")
+    product = fields[1].strip().upper() if len(fields) > 1 else ""
+    return 9 if product == "O65M" or product.startswith("REDMI WATCH 5") else 8
+
+
 def params(default=600):
     def integer(name, alias, fallback, maximum):
         raw = request.args.get(name, request.args.get(alias, str(fallback)))
@@ -272,26 +279,39 @@ def params(default=600):
             raise ApiError(400, "无效格式参数")
         return raw in ("1","true","yes","on")
     lvgl, png = flag("ifLVGL"), flag("ifPNG")
-    return integer("width","w",default,2047), integer("quality","q",50,100), "lvgl" if lvgl else "png" if png else "jpeg"
+    raw = request.args.get("lvgl")
+    if raw is None:
+        major = _legacy_lvgl_major()
+    elif raw in ("8", "9"):
+        major = int(raw)
+    else:
+        raise ApiError(400, "lvgl 必须为 8 或 9")
+    fmt = ("lvgl9" if major == 9 else "lvgl") if lvgl else "png" if png else "jpeg"
+    return integer("width","w",default,2047), integer("quality","q",50,100), fmt
 
 
 def process(image, options):
     width, quality, fmt = options
+    is_lvgl = fmt in ("lvgl", "lvgl9")
     if image.width*image.height > int(os.environ.get("MAX_IMAGE_PIXELS", "32000000")):
         raise ApiError(413, "图片超过像素预算")
     ow, oh = image.size
     with image.convert("RGBA") as rgba, Image.new("RGB", image.size, "white") as rgb:
         with rgba.getchannel("A") as alpha:
             rgb.paste(rgba, mask=alpha)
-        ratio = min(1, width/ow, (2047 if fmt=="lvgl" else int(os.environ.get("MAX_OUTPUT_HEIGHT", "8192")))/oh)
+        cap = 2047 if is_lvgl else int(os.environ.get("MAX_OUTPUT_HEIGHT", "8192"))
+        ratio = min(1, width/ow, cap/oh)
         size = max(1,int(ow*ratio)), max(1,int(oh*ratio))
         with rgb.resize(size, Image.Resampling.LANCZOS) as resized:
             out = io.BytesIO()
-            if fmt == "lvgl":
+            if is_lvgl:
                 w,h = size
                 with resized.quantize(colors=256) as indexed:
                     palette = indexed.getpalette() or []
-                    out.write(struct.pack("<I",10 | w<<10 | h<<21))
+                    if fmt == "lvgl9":
+                        out.write(struct.pack("<BBHHHHH", 0x19, 10, 0, w, h, w, 0))
+                    else:
+                        out.write(struct.pack("<I",10 | w<<10 | h<<21))
                     for i in range(256):
                         r,green,b = palette[i*3:i*3+3] if i*3+2<len(palette) else (0,0,0)
                         out.write(bytes((b,green,r,255)))
@@ -304,11 +324,12 @@ def process(image, options):
     body = out.getvalue()
     if len(body)>int(os.environ.get("MAX_OUTPUT_BYTES",4*1024**2)):
         raise ApiError(413,"成品超过响应预算，请降低 width/quality")
-    return body, {"type":{"jpeg":"image/jpeg","png":"image/png","lvgl":"application/octet-stream"}[fmt],"original":f"{ow}x{oh}","actual":f"{size[0]}x{size[1]}"}
+    return body, {"type":"application/octet-stream" if is_lvgl else {"jpeg":"image/jpeg","png":"image/png"}[fmt],"original":f"{ow}x{oh}","actual":f"{size[0]}x{size[1]}"}
 
 
 def serve(value, loader, default=600, ttl=86400, lane="page"):
     options = params(default)
+    inferred = options[2] in ("lvgl", "lvgl9") and "lvgl" not in request.args
     key = cache.key([VERSION,value,scope(),options])
     gate, slots, wait = LANES[lane]
     def generate():
@@ -340,10 +361,13 @@ def serve(value, loader, default=600, ttl=86400, lane="page"):
     if if_none_match and etag in [tag.strip() for tag in if_none_match.split(",")]:
         res = Response(status=304)
         res.headers["ETag"] = etag
-        res.headers["Cache-Control"] = "public, max-age=86400"
-        res.headers["CDN-Cache-Control"] = "public, max-age=86400"
+        res.headers["Cache-Control"] = "private, no-store" if inferred else "public, max-age=86400"
+        res.headers["CDN-Cache-Control"] = res.headers["Cache-Control"]
         return res
     headers = {"Content-Length":str(len(body)),"ETag":etag,"X-Cache":"HIT" if hit else "MISS","X-Image-Version":VERSION,"X-Image-Original-Size":info["original"],"X-Image-Actual-Size":info["actual"]}
+    if inferred:
+        headers["Cache-Control"] = "private, no-store"
+        headers["CDN-Cache-Control"] = "private, no-store"
     return Response(body,content_type=info["type"],headers=headers)
 
 
@@ -365,6 +389,7 @@ def _flask(name):
 
 def create_app(name):
     app = _flask(name)
+    app.url_map.strict_slashes = False
     app.json.ensure_ascii = False
     original_wsgi=app.wsgi_app
     def path_fix(environ,start_response):
@@ -381,7 +406,13 @@ def create_app(name):
     @app.after_request
     def finish(response):
         private = bool(request.headers.get("Cookie") or request.headers.get("Authorization"))
-        policy = "private, no-store" if private else "no-store" if response.status_code>=400 else "public, max-age=86400" if response.mimetype in ("image/jpeg","image/png","application/octet-stream") else "private, no-cache"
+        existing = response.headers.get("Cache-Control", "")
+        if private:
+            policy = "private, no-store"
+        elif response.status_code>=400:
+            policy = "no-store"
+        else:
+            policy = existing or ("public, max-age=86400" if response.mimetype in ("image/jpeg","image/png","application/octet-stream") else "private, no-cache")
         response.headers["Cache-Control"] = policy
         response.headers["CDN-Cache-Control"] = policy
         if response.status_code>=400 and response.is_json:
@@ -390,6 +421,10 @@ def create_app(name):
         if response.status_code in (429,503):
             response.headers.setdefault("Retry-After","2")
         return response
+    @app.errorhandler(HTTPException)
+    def http_error(e):
+        message = "路由未找到" if e.code == 404 else "请求方法不允许" if e.code == 405 else (e.description or "请求失败")
+        return jsonify(code=e.code, message=message), e.code
     @app.errorhandler(ApiError)
     def error(e):
         return jsonify(code=e.status,message=e.message),e.status,{"Retry-After":str(e.retry_after)}
